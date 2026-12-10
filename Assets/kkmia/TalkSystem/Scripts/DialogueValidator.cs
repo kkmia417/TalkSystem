@@ -74,7 +74,25 @@ namespace kkmia.TalkSystem
 
         private static void ValidateData(IEnumerable<DialogueData> data, DialogueValidationReport report, IEnumerable<int> entryIds)
         {
-            var rows = data != null ? data.ToList() : new List<DialogueData>();
+            foreach (var step in ValidateDataSteps(data, report, entryIds)) { }
+        }
+
+        internal static IEnumerable<object> ValidateDataSteps(IEnumerable<DialogueData> data,
+            DialogueValidationReport report, IEnumerable<int> entryIds = null)
+        {
+            var rows = data as List<DialogueData>;
+            if (rows == null)
+            {
+                rows = new List<DialogueData>();
+                if (data != null)
+                {
+                    foreach (var row in data)
+                    {
+                        rows.Add(row);
+                        yield return null;
+                    }
+                }
+            }
             var byId = new Dictionary<int, DialogueData>();
             var seen = new Dictionary<int, int>();
             var triggerKeys = new Dictionary<string, int>();
@@ -109,6 +127,7 @@ namespace kkmia.TalkSystem
                 ValidateChoiceSyntax(row, report);
                 ValidateStageSyntax(row, report);
                 ValidateMediaSyntax(row, report);
+                yield return null;
             }
 
             foreach (var row in rows)
@@ -122,10 +141,13 @@ namespace kkmia.TalkSystem
                     if (choice.NextId >= 0 && !byId.ContainsKey(choice.NextId))
                         report.Add(DialogueValidationSeverity.Error, row.RowNumber, DialogueSchema.Choices, "Choice target " + choice.NextId + " does not exist.");
                 }
+                yield return null;
             }
 
-            ValidateReachability(rows, byId, report, entryIds);
-            DetectCycles(rows, byId, report);
+            foreach (var step in ValidateReachability(rows, byId, report, entryIds))
+                yield return step;
+            foreach (var step in DetectCycles(rows, byId, report))
+                yield return step;
         }
 
         private static void ValidateChoiceSyntax(DialogueData row, DialogueValidationReport report)
@@ -185,16 +207,31 @@ namespace kkmia.TalkSystem
                     "Transition duration must not be negative: \"" + raw.Trim() + "\".");
         }
 
-        private static void ValidateReachability(List<DialogueData> rows, Dictionary<int, DialogueData> byId, DialogueValidationReport report, IEnumerable<int> entryIds)
+        private static IEnumerable<object> ValidateReachability(List<DialogueData> rows, Dictionary<int, DialogueData> byId, DialogueValidationReport report, IEnumerable<int> entryIds)
         {
-            var starts = entryIds != null ? entryIds.Where(byId.ContainsKey).ToList() : rows.Where(r => r.HasTriggerKey).Select(r => r.Id).ToList();
-            if (starts.Count == 0 && rows.Count > 0)
-                starts.Add(rows[0].Id);
-
             var reachable = new HashSet<int>();
-            var stack = new Stack<int>(starts);
+            var stack = new Stack<int>();
+            if (entryIds != null)
+            {
+                foreach (var id in entryIds)
+                {
+                    if (byId.ContainsKey(id)) stack.Push(id);
+                    yield return null;
+                }
+            }
+            else
+            {
+                foreach (var row in rows)
+                {
+                    if (row.HasTriggerKey) stack.Push(row.Id);
+                    yield return null;
+                }
+            }
+            if (stack.Count == 0 && rows.Count > 0) stack.Push(rows[0].Id);
+
             while (stack.Count > 0)
             {
+                yield return null;
                 var id = stack.Pop();
                 if (!reachable.Add(id)) continue;
 
@@ -213,6 +250,7 @@ namespace kkmia.TalkSystem
             {
                 if (!reachable.Contains(row.Id))
                     report.Add(DialogueValidationSeverity.Warning, row.RowNumber, DialogueSchema.Id, "Row is unreachable from configured entry points.");
+                yield return null;
             }
         }
 
@@ -221,7 +259,7 @@ namespace kkmia.TalkSystem
 
         // 反復DFS（三色マーキング）による循環検出。
         // 再帰だと長大なチェーンで StackOverflow になり得るため明示スタックで実装する。
-        private static void DetectCycles(List<DialogueData> rows, Dictionary<int, DialogueData> byId, DialogueValidationReport report)
+        private static IEnumerable<object> DetectCycles(List<DialogueData> rows, Dictionary<int, DialogueData> byId, DialogueValidationReport report)
         {
             var color = new Dictionary<int, int>();
             var reported = new HashSet<int>();
@@ -229,6 +267,7 @@ namespace kkmia.TalkSystem
 
             foreach (var startRow in rows)
             {
+                yield return null;
                 var startId = startRow.Id;
                 int startColor;
                 if (color.TryGetValue(startId, out startColor) && startColor == ColorDone)
@@ -237,6 +276,7 @@ namespace kkmia.TalkSystem
                 stack.Push(startId);
                 while (stack.Count > 0)
                 {
+                    yield return null;
                     var id = stack.Peek();
                     int state;
                     color.TryGetValue(id, out state);

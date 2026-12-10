@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Text;
 
 namespace kkmia.TalkSystem
@@ -8,27 +10,59 @@ namespace kkmia.TalkSystem
         public static DialogueCsvDocument Parse(string text)
         {
             var diagnostics = new DialogueValidationReport();
-            var records = new List<List<string>>();
-            var recordStartLines = new List<int>();
+            IReadOnlyList<string> headers = null;
+            var rows = new List<DialogueCsvRow>();
+            using (var reader = new StringReader(text ?? string.Empty))
+            {
+                foreach (var row in ReadSteps(reader, diagnostics))
+                {
+                    if (row == null) continue;
+                    if (headers == null) headers = row.Values;
+                    else rows.Add(row);
+                }
+            }
+
+            return new DialogueCsvDocument(headers ?? new List<string>(), rows, diagnostics);
+        }
+
+        // Null steps are checkpoints, including inside long quoted fields and blank lines.
+        // The caller owns the reader. Only the current record is retained by this iterator.
+        internal static IEnumerable<DialogueCsvRow> ReadSteps(TextReader reader, DialogueValidationReport diagnostics)
+        {
+            if (reader == null) throw new ArgumentNullException(nameof(reader));
             var current = new List<string>();
             var field = new StringBuilder();
             var inQuotes = false;
             var lineNumber = 1;
             var recordStartLine = 1;
-            var value = text ?? string.Empty;
+            var characters = 0;
+            var firstCharacter = true;
 
-            for (var i = 0; i < value.Length; i++)
+            while (true)
             {
-                var c = value[i];
+                if (++characters >= 4096)
+                {
+                    characters = 0;
+                    yield return null;
+                }
+
+                var next = reader.Read();
+                if (next < 0) break;
+                var c = (char)next;
+                if (firstCharacter)
+                {
+                    firstCharacter = false;
+                    if (c == '\uFEFF') continue;
+                }
 
                 if (inQuotes)
                 {
                     if (c == '"')
                     {
-                        if (i + 1 < value.Length && value[i + 1] == '"')
+                        if (reader.Peek() == '"')
                         {
                             field.Append('"');
-                            i++;
+                            reader.Read();
                         }
                         else
                         {
@@ -65,11 +99,12 @@ namespace kkmia.TalkSystem
                 {
                     current.Add(field.ToString());
                     field.Length = 0;
-                    AddRecord(records, recordStartLines, current, recordStartLine);
+                    if (current.Count != 1 || !string.IsNullOrEmpty(current[0]))
+                        yield return new DialogueCsvRow(recordStartLine, current);
                     current = new List<string>();
 
-                    if (c == '\r' && i + 1 < value.Length && value[i + 1] == '\n')
-                        i++;
+                    if (c == '\r' && reader.Peek() == '\n')
+                        reader.Read();
 
                     lineNumber++;
                     recordStartLine = lineNumber;
@@ -84,17 +119,8 @@ namespace kkmia.TalkSystem
                 diagnostics.Add(DialogueValidationSeverity.Error, recordStartLine, string.Empty, "CSV quoted field is not closed.");
 
             current.Add(field.ToString());
-            AddRecord(records, recordStartLines, current, recordStartLine);
-
-            if (records.Count == 0)
-                return new DialogueCsvDocument(new List<string>(), new List<DialogueCsvRow>(), diagnostics);
-
-            var headers = records[0];
-            var rows = new List<DialogueCsvRow>();
-            for (var i = 1; i < records.Count; i++)
-                rows.Add(new DialogueCsvRow(recordStartLines[i], records[i]));
-
-            return new DialogueCsvDocument(headers, rows, diagnostics);
+            if (current.Count != 1 || !string.IsNullOrEmpty(current[0]))
+                yield return new DialogueCsvRow(recordStartLine, current);
         }
 
         public static string Write(IReadOnlyList<string> headers, IEnumerable<IReadOnlyList<string>> rows)
@@ -109,15 +135,6 @@ namespace kkmia.TalkSystem
             }
 
             return builder.ToString();
-        }
-
-        private static void AddRecord(List<List<string>> records, List<int> lines, List<string> record, int lineNumber)
-        {
-            if (record.Count == 1 && string.IsNullOrEmpty(record[0]))
-                return;
-
-            records.Add(record);
-            lines.Add(lineNumber);
         }
 
         private static void AppendRecord(StringBuilder builder, IReadOnlyList<string> values)

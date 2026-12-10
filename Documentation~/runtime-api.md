@@ -172,10 +172,33 @@ saveSystem.SetMissingDialoguePolicy(DialogueMissingDialoguePolicy.UseFallbackDia
 
 Use `IDialogueRepositoryLoader` when dialogue data is loaded after scene boot, from remote content, or from Addressables.
 
+`TextAssetDialogueRepositoryLoader` parses records, builds the repository, and validates the graph across frames. It uses a default **4 ms soft CPU budget per frame**, checked between work items, with at most 4,096 work items per batch. CSV scanning also checkpoints inside long quoted fields (about every 4,096 characters). All Unity objects and callbacks stay on the main thread; no worker threads are required.
+
 ```csharp
 DialogueManager.Instance.LoadRepository(
     new TextAssetDialogueRepositoryLoader(dialogueCsv));
 ```
+
+Enable **Load Csv Asynchronously** on `DialogueManager` to use this path for its initial serialized CSV. The default remains synchronous for existing scenes that start dialogue immediately after `Awake`. Bind a view while loading as usual, but wait for `RepositoryLoaded` before starting dialogue. Check `Repository` and `IsLoading` when subscribing after initialization; `RepositoryLoaded` fires for successful asynchronous loads, not synchronous `Awake`.
+
+```csharp
+manager.RepositoryLoaded += repository => manager.StartDialogue(1);
+manager.LoadRepository(new TextAssetDialogueRepositoryLoader(dialogueCsv, millisecondsPerFrame: 2));
+```
+
+`IsLoading` covers parsing and validation. Replacement loads keep the current repository until the new one is complete; requests made during an active dialogue are rejected. Failure preserves the current repository and raises `ErrorRaised`. Starting another load cancels the previous one, and callbacks from obsolete loads are ignored. `CancelRepositoryLoad()`, disabling the manager, or destroying it disposes the active load, including nested loaders and open file readers. A cancelled initial load must be started again explicitly.
+
+For a **local filesystem path**, avoid loading the entire source into a `TextAsset`:
+
+```csharp
+manager.LoadRepository(new FileDialogueRepositoryLoader(csvPath, millisecondsPerFrame: 4));
+```
+
+The file loader uses a buffered UTF-8 `StreamReader` with BOM detection and closes it on completion, I/O failure, or enumerator disposal. This is for readable local files, not URLs or platform-specific packaged `StreamingAssets` URLs. For custom synchronous input, `CsvLoader.ParseReader<DialogueData>(reader)` consumes records incrementally and leaves ownership of the reader with the caller.
+
+Runtime loading no longer builds a full `DialogueCsvDocument` or sorts rows after parsing. It retains the first row for duplicate IDs and preserves CSV row order. Editor APIs such as `DialogueCsvCodec.Parse` still return a complete document. Recoverable CSV diagnostics retain the existing behavior (log malformed rows and continue); I/O failures call `onError` without publishing a partial repository.
+
+The budget is not a hard frame-time guarantee: `TextAsset.text` extraction, filesystem reads, individual cell conversion, collection growth, and garbage collection can exceed it. A `TextAsset` still holds the full source, and both loaders retain the final dialogue data and validation messages in memory. A single large cell also needs memory proportional to its size. Split databases by chapter when the final dataset itself is too large.
 
 For large games, split dialogue into multiple databases and merge them after loading:
 

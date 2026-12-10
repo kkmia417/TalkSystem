@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using UnityEngine;
 
@@ -22,9 +23,26 @@ namespace kkmia.TalkSystem
                 return;
             }
 
-            _cache = CsvLoader.Parse<DialogueData>(csv);
-            _ordered.AddRange(_cache.Values.OrderBy(d => d.RowNumber));
+            _cache = new Dictionary<int, DialogueData>();
+            var parseReport = new DialogueValidationReport();
+            using (var reader = new StringReader(csv.text))
+            {
+                foreach (var row in CsvLoader.ReadSteps<DialogueData>(reader, parseReport))
+                {
+                    if (row != null && CsvLoader.AddRow(_cache, row)) _ordered.Add(row);
+                }
+            }
+            foreach (var message in parseReport.Messages) CsvLoader.LogMessage(message);
             ValidationReport = DialogueValidator.ValidateData(_ordered);
+        }
+
+        // The loader transfers ownership after completing validation. No bulk copy or sort.
+        internal DialogueRepository(Dictionary<int, DialogueData> cache, List<DialogueData> ordered,
+            DialogueValidationReport report)
+        {
+            _cache = cache;
+            _ordered = ordered;
+            ValidationReport = report;
         }
 
         public DialogueRepository(IEnumerable<DialogueData> data)
