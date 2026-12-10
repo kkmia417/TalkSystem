@@ -15,6 +15,110 @@ namespace kkmia.TalkSystem.Tests
                                          "1,A,Choose,-1,,,,,Go->2|Stay->-1\n" +
                                          "2,A,End,-1,,,,,\n";
 
+        [UnityTest]
+        public IEnumerator Manager_AsyncStartupReplacementFailureAndCancellation_PreserveLifecycle()
+        {
+            yield return new EnterPlayMode();
+            yield return ExerciseAsyncManager();
+            yield return new ExitPlayMode();
+        }
+
+        private static IEnumerator ExerciseAsyncManager()
+        {
+            var gameObject = new GameObject("AsyncDialogueManager");
+            gameObject.SetActive(false);
+            var manager = gameObject.AddComponent<DialogueManager>();
+            var asset = new TextAsset(Csv);
+            var view = CreateView("AsyncView");
+            var replacementView = CreateView("ReplacementView");
+            try
+            {
+                SetPrivateField(manager, "csvFile", asset);
+                SetPrivateField(manager, "loadCsvAsynchronously", true);
+                SetPrivateField(manager, "view", view);
+                var loaded = 0;
+                manager.RepositoryLoaded += _ => { Assert.IsFalse(manager.IsLoading); loaded++; };
+                gameObject.SetActive(true);
+                Assert.IsTrue(manager.IsLoading);
+                Assert.IsNull(manager.Repository);
+                manager.SetView(replacementView);
+                yield return WaitForLoad(manager);
+                Assert.AreEqual(1, loaded);
+                Assert.IsNotNull(manager.Repository.Get(1));
+                manager.StartDialogue(1);
+                Assert.AreEqual(1, manager.History.Count);
+                manager.RequestNext();
+                Assert.AreEqual(2, manager.History.Count);
+                manager.EndDialogue();
+
+                var original = manager.Repository;
+                var pending = new PendingLoader();
+                manager.LoadRepository(new CompositeDialogueRepositoryLoader(new[] { pending }));
+                while (!pending.Started) yield return null;
+                manager.CancelRepositoryLoad();
+                Assert.IsTrue(pending.Disposed, "Cancellation must dispose nested loaders.");
+                Assert.IsFalse(manager.IsLoading);
+                Assert.AreSame(original, manager.Repository);
+
+                var errors = 0;
+                manager.ErrorRaised += _ => errors++;
+                LogAssert.Expect(LogType.Error, "DialogueManager: Expected loading failure.");
+                manager.LoadRepository(new FailingLoader());
+                yield return WaitForLoad(manager);
+                Assert.AreEqual(1, errors);
+                Assert.AreEqual(1, loaded);
+                Assert.AreSame(original, manager.Repository);
+
+                pending = new PendingLoader();
+                manager.LoadRepository(pending);
+                while (!pending.Started) yield return null;
+                manager.LoadRepository(new TextAssetDialogueRepositoryLoader(asset));
+                Assert.IsTrue(pending.Disposed);
+                yield return WaitForLoad(manager);
+                Assert.AreEqual(2, loaded);
+
+                pending = new PendingLoader();
+                manager.LoadRepository(pending);
+                while (!pending.Started) yield return null;
+                manager.enabled = false;
+                Assert.IsTrue(pending.Disposed);
+                Assert.IsFalse(manager.IsLoading);
+            }
+            finally
+            {
+                Object.DestroyImmediate(gameObject);
+                Destroy(view);
+                Destroy(replacementView);
+                Object.DestroyImmediate(asset);
+            }
+        }
+
+        private static IEnumerator WaitForLoad(DialogueManager manager)
+        {
+            for (var frame = 0; manager.IsLoading && frame < 1000; frame++) yield return null;
+            Assert.IsFalse(manager.IsLoading, "Loading did not finish within 1000 frames.");
+        }
+
+        private sealed class PendingLoader : IDialogueRepositoryLoader
+        {
+            public bool Started;
+            public bool Disposed;
+            public IEnumerator Load(Action<IDialogueRepository> onCompleted, Action<string> onError)
+            {
+                try { Started = true; while (true) yield return null; }
+                finally { Disposed = true; }
+            }
+        }
+
+        private sealed class FailingLoader : IDialogueRepositoryLoader
+        {
+            public IEnumerator Load(Action<IDialogueRepository> onCompleted, Action<string> onError)
+            {
+                yield return null;
+                throw new InvalidOperationException("Expected loading failure.");
+            }
+        }
+
         [Test]
         public void Manager_NaturalEnd_HidesViewAndRaisesEndedOnce()
         {
@@ -115,8 +219,7 @@ namespace kkmia.TalkSystem.Tests
                     "1,A,Runtime loaded,2,,,,reward\n" +
                     "2,A,End,-1,,,,\n")));
 
-                yield return null;
-                yield return null;
+                yield return WaitForLoad(manager);
 
                 Assert.IsNotNull(manager.Repository);
 
@@ -196,6 +299,32 @@ namespace kkmia.TalkSystem.Tests
                 Destroy(manager);
                 Destroy(view);
             }
+        }
+
+        [Test]
+        public void Manager_ImmediatelyCompletedLoader_CanStartAnotherLoadFromCompletion()
+        {
+            var manager = CreateManagerWithoutCsv(null);
+            var first = new ManualRepositoryLoader();
+            var second = new ManualRepositoryLoader();
+            first.Complete(CreateRepository("1", "First"));
+            second.Complete(CreateRepository("2", "Second"));
+            var completions = 0;
+            try
+            {
+                manager.RepositoryLoaded += _ =>
+                {
+                    completions++;
+                    if (completions == 1) manager.LoadRepository(second);
+                };
+                manager.LoadRepository(first);
+                Assert.AreEqual(2, completions);
+                Assert.IsFalse(manager.IsLoading);
+                Assert.AreEqual("Second", manager.Repository.Get(2).Text);
+                manager.CancelRepositoryLoad();
+                Assert.AreEqual("Second", manager.Repository.Get(2).Text);
+            }
+            finally { Destroy(manager); }
         }
 
         [Test]

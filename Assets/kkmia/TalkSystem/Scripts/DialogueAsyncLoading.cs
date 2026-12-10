@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.IO;
 using UnityEngine;
 
 namespace kkmia.TalkSystem
@@ -13,24 +14,114 @@ namespace kkmia.TalkSystem
     public sealed class TextAssetDialogueRepositoryLoader : IDialogueRepositoryLoader
     {
         private readonly TextAsset _csv;
+        private readonly double _millisecondsPerFrame;
 
-        public TextAssetDialogueRepositoryLoader(TextAsset csv)
+        public TextAssetDialogueRepositoryLoader(TextAsset csv, double millisecondsPerFrame = 4)
         {
             _csv = csv;
+            _millisecondsPerFrame = DialogueRepositoryLoading.ValidateBudget(millisecondsPerFrame);
         }
 
         public IEnumerator Load(Action<IDialogueRepository> onCompleted, Action<string> onError)
         {
-            yield return null;
-
-            if (_csv == null)
+            return DialogueRepositoryLoading.Load(() =>
             {
-                if (onError != null) onError("CSV TextAsset is null.");
+                if (_csv == null) throw new InvalidOperationException("CSV TextAsset is null.");
+                return new StringReader(_csv.text);
+            }, _millisecondsPerFrame, onCompleted, onError);
+        }
+    }
+
+    /// <summary>Streams a local CSV file. Disposing the load enumerator closes the reader.</summary>
+    public sealed class FileDialogueRepositoryLoader : IDialogueRepositoryLoader
+    {
+        private readonly string _path;
+        private readonly double _millisecondsPerFrame;
+
+        public FileDialogueRepositoryLoader(string path, double millisecondsPerFrame = 4)
+        {
+            _path = path;
+            _millisecondsPerFrame = DialogueRepositoryLoading.ValidateBudget(millisecondsPerFrame);
+        }
+
+        public IEnumerator Load(Action<IDialogueRepository> onCompleted, Action<string> onError)
+        {
+            return DialogueRepositoryLoading.Load(() => new StreamReader(_path),
+                _millisecondsPerFrame, onCompleted, onError);
+        }
+    }
+
+    internal static class DialogueRepositoryLoading
+    {
+        internal static double ValidateBudget(double millisecondsPerFrame)
+        {
+            if (double.IsNaN(millisecondsPerFrame) || double.IsInfinity(millisecondsPerFrame) || millisecondsPerFrame <= 0)
+                throw new ArgumentOutOfRangeException(nameof(millisecondsPerFrame));
+            return millisecondsPerFrame;
+        }
+
+        internal static IEnumerator Load(Func<TextReader> openReader, double millisecondsPerFrame,
+            Action<IDialogueRepository> onCompleted, Action<string> onError)
+        {
+            yield return null;
+            TextReader reader = null;
+            string error = null;
+            try { reader = openReader(); }
+            catch (Exception exception) { error = exception.Message; }
+            if (error != null)
+            {
+                onError?.Invoke(error);
                 yield break;
             }
 
-            if (onCompleted != null)
-                onCompleted(new DialogueRepository(_csv));
+            IDialogueRepository result = null;
+            using (reader)
+            using (var steps = Build(reader, repository => result = repository).GetEnumerator())
+            {
+                var timer = System.Diagnostics.Stopwatch.StartNew();
+                var workItems = 0;
+                while (true)
+                {
+                    bool more = false;
+                    try { more = steps.MoveNext(); }
+                    catch (Exception exception) { error = exception.Message; }
+                    if (error != null || !more) break;
+
+                    // Time is a soft budget; the work limit also bounds fast devices and tests.
+                    if (++workItems >= 4096 || timer.Elapsed.TotalMilliseconds >= millisecondsPerFrame)
+                    {
+                        yield return null;
+                        workItems = 0;
+                        timer.Restart();
+                    }
+                }
+            }
+
+            if (error != null) onError?.Invoke(error);
+            else onCompleted?.Invoke(result);
+        }
+
+        private static IEnumerable<object> Build(TextReader reader, Action<IDialogueRepository> onCompleted)
+        {
+            var cache = new Dictionary<int, DialogueData>();
+            var ordered = new List<DialogueData>();
+            var parseReport = new DialogueValidationReport();
+            foreach (var row in CsvLoader.ReadSteps<DialogueData>(reader, parseReport))
+            {
+                if (row != null && CsvLoader.AddRow(cache, row)) ordered.Add(row);
+                yield return null;
+            }
+            foreach (var message in parseReport.Messages)
+            {
+                CsvLoader.LogMessage(message);
+                yield return null;
+            }
+
+            var report = new DialogueValidationReport();
+            foreach (var step in DialogueValidator.ValidateDataSteps(ordered, report))
+                yield return step;
+
+            onCompleted(new DialogueRepository(cache, ordered, report));
         }
     }
 

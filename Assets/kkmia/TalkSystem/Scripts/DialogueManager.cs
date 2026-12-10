@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
 
@@ -26,6 +27,8 @@ namespace kkmia.TalkSystem
         [Header("CSVファイル")]
         [Tooltip("会話データを含むCSVファイル (TextAsset)")]
         [SerializeField] private TextAsset csvFile;
+        [Tooltip("CSVの初期読み込みを複数フレームに分散します。RepositoryLoadedを待って会話を開始してください。")]
+        [SerializeField] private bool loadCsvAsynchronously;
 
         [Header("DialogueView (任意)")]
         [Tooltip("シーン内のViewが自動登録される場合は設定不要")]
@@ -42,6 +45,11 @@ namespace kkmia.TalkSystem
         private IDialogueEventDispatcher _eventDispatcher;
         private int _repositoryLoadGeneration;
         private bool _destroyed;
+        private IEnumerator _loadRoutine;
+        private Coroutine _loadCoroutine;
+
+        public bool IsLoading { get; private set; }
+        public event Action<IDialogueRepository> RepositoryLoaded;
 
         public event Action<DialogueEventContext> LineStarted;
         public event Action<DialogueEventContext> LineCompleted;
@@ -119,20 +127,25 @@ namespace kkmia.TalkSystem
             });
 
             if (csvFile != null)
-                _repository = new DialogueRepository(csvFile);
+            {
+                if (loadCsvAsynchronously)
+                    LoadRepository(new TextAssetDialogueRepositoryLoader(csvFile));
+                else
+                    _repository = new DialogueRepository(csvFile);
+            }
 
             if (view != null)
                 SetView(view);
 
-            // Repository / View の初期化後に通知する。先に有効化済みの Binder が
-            // ここで接続でき、後から有効化される Binder は OnEnable で直接接続する。
+            // Binder は非同期読み込み中でも View を登録できる。
+            // 会話の開始は同期初期化後、または RepositoryLoaded の通知後に行う。
             RaiseInstanceChanged(this);
         }
 
         private void OnDestroy()
         {
             _destroyed = true;
-            _repositoryLoadGeneration++;
+            CancelRepositoryLoad();
 
             if (Instance == this)
             {
@@ -141,6 +154,11 @@ namespace kkmia.TalkSystem
             }
 
             DisposePresenter();
+        }
+
+        private void OnDisable()
+        {
+            CancelRepositoryLoad();
         }
 
         private static void RaiseInstanceChanged(DialogueManager instance)
@@ -252,30 +270,96 @@ namespace kkmia.TalkSystem
                 return;
             }
 
-            var generation = ++_repositoryLoadGeneration;
-            StartCoroutine(loader.Load(repository =>
-            {
-                if (!IsCurrentRepositoryLoad(generation))
-                    return;
+            CancelRepositoryLoad();
+            IsLoading = true;
+            var generation = _repositoryLoadGeneration;
+            _loadRoutine = LoadRepositoryRoutine(loader, generation);
+            var coroutine = StartCoroutine(_loadRoutine);
+            // A custom loader may finish immediately, or start another load in its completion event.
+            if (IsCurrentRepositoryLoad(generation) && IsLoading) _loadCoroutine = coroutine;
+        }
 
-                if (repository == null)
-                {
-                    RaiseRepositoryLoadError(generation, "Dialogue repository loader completed without a repository.");
-                    return;
-                }
+        public void CancelRepositoryLoad()
+        {
+            _repositoryLoadGeneration++;
+            if (_loadCoroutine != null) StopCoroutine(_loadCoroutine);
+            (_loadRoutine as IDisposable)?.Dispose();
+            _loadCoroutine = null;
+            _loadRoutine = null;
+            IsLoading = false;
+        }
 
-                _repository = repository;
-                if (view != null)
-                {
-                    // Repository が差し替わったら新 Repository 用に Presenter を作り直す。
-                    CreatePresenter(view);
-                    view.Clear();
-                    view.gameObject.SetActive(false);
-                }
-            }, error =>
+        private IEnumerator LoadRepositoryRoutine(IDialogueRepositoryLoader loader, int generation)
+        {
+            IDialogueRepository repository = null;
+            string error = null;
+            var stack = new Stack<IEnumerator>();
+            try
             {
+                IEnumerator loading = null;
+                try
+                {
+                    loading = loader.Load(value =>
+                    {
+                        if (IsCurrentRepositoryLoad(generation)) repository = value;
+                    }, message =>
+                    {
+                        if (IsCurrentRepositoryLoad(generation))
+                            error = string.IsNullOrEmpty(message) ? "Dialogue repository loading failed." : message;
+                    });
+                }
+                catch (Exception exception) { error = exception.Message; }
+                if (loading != null) stack.Push(loading);
+                while (stack.Count > 0 && error == null && IsCurrentRepositoryLoad(generation))
+                {
+                    var current = stack.Peek();
+                    bool more = false;
+                    object yielded = null;
+                    try
+                    {
+                        more = current.MoveNext();
+                        if (more) yielded = current.Current;
+                    }
+                    catch (Exception exception) { error = exception.Message; }
+                    if (error != null) break;
+                    if (!more)
+                    {
+                        stack.Pop();
+                        (current as IDisposable)?.Dispose();
+                    }
+                    else if (yielded is IEnumerator nested)
+                        stack.Push(nested);
+                    else
+                        yield return yielded;
+                }
+            }
+            finally
+            {
+                while (stack.Count > 0) (stack.Pop() as IDisposable)?.Dispose();
+                if (IsCurrentRepositoryLoad(generation))
+                {
+                    _loadRoutine = null;
+                    _loadCoroutine = null;
+                    IsLoading = false;
+                }
+            }
+
+            if (!IsCurrentRepositoryLoad(generation)) yield break;
+            if (error != null || repository == null)
+            {
+                error = error ?? "Dialogue repository loader completed without a repository.";
                 RaiseRepositoryLoadError(generation, error);
-            }));
+                yield break;
+            }
+
+            _repository = repository;
+            if (view != null)
+            {
+                CreatePresenter(view);
+                view.Clear();
+                view.gameObject.SetActive(false);
+            }
+            RepositoryLoaded?.Invoke(repository);
         }
 
         public void StartDialogue(int id)
