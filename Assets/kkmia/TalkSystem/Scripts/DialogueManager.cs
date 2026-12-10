@@ -272,8 +272,11 @@ namespace kkmia.TalkSystem
 
             CancelRepositoryLoad();
             IsLoading = true;
-            _loadRoutine = LoadRepositoryRoutine(loader, _repositoryLoadGeneration);
-            _loadCoroutine = StartCoroutine(_loadRoutine);
+            var generation = _repositoryLoadGeneration;
+            _loadRoutine = LoadRepositoryRoutine(loader, generation);
+            var coroutine = StartCoroutine(_loadRoutine);
+            // A custom loader may finish immediately, or start another load in its completion event.
+            if (IsCurrentRepositoryLoad(generation) && IsLoading) _loadCoroutine = coroutine;
         }
 
         public void CancelRepositoryLoad()
@@ -288,8 +291,6 @@ namespace kkmia.TalkSystem
 
         private IEnumerator LoadRepositoryRoutine(IDialogueRepositoryLoader loader, int generation)
         {
-            // Always defer completion so StartCoroutine can return its handle first.
-            yield return null;
             IDialogueRepository repository = null;
             string error = null;
             var stack = new Stack<IEnumerator>();

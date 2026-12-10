@@ -302,6 +302,32 @@ namespace kkmia.TalkSystem.Tests
         }
 
         [Test]
+        public void Manager_ImmediatelyCompletedLoader_CanStartAnotherLoadFromCompletion()
+        {
+            var manager = CreateManagerWithoutCsv(null);
+            var first = new ManualRepositoryLoader();
+            var second = new ManualRepositoryLoader();
+            first.Complete(CreateRepository("1", "First"));
+            second.Complete(CreateRepository("2", "Second"));
+            var completions = 0;
+            try
+            {
+                manager.RepositoryLoaded += _ =>
+                {
+                    completions++;
+                    if (completions == 1) manager.LoadRepository(second);
+                };
+                manager.LoadRepository(first);
+                Assert.AreEqual(2, completions);
+                Assert.IsFalse(manager.IsLoading);
+                Assert.AreEqual("Second", manager.Repository.Get(2).Text);
+                manager.CancelRepositoryLoad();
+                Assert.AreEqual("Second", manager.Repository.Get(2).Text);
+            }
+            finally { Destroy(manager); }
+        }
+
+        [Test]
         public void Manager_LoadRepository_RejectsActiveSessionReplacement()
         {
             var view = CreateView("DialogueView");
